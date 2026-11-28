@@ -7,9 +7,8 @@
 
 #include <stdlib.h>
 
-#define MYPORT "3490"
 #define BACKLOG 10
-#define BUFFER_CAPACITY 16000
+#define BUFFER_CAPACITY 8192
 
 // https://en.wikipedia.org/wiki/C_data_types
 // COMPILE + RUN: make -C build && ./build/webserver 
@@ -17,6 +16,8 @@
 //printf 'GET /index.html HTTP/1.1\r\nHost: localhost:1234\r\nConnection: close\r\n\r\n GET /index.html HTTP/1.1\r\nHost: localhost:1234\r\nConnection: close\r\n\r\n' | nc 127.0.0.1 1234
 
 //git push -u origin main
+
+//./test/check_submission.sh praxis1
 
 
 enum RequestType {
@@ -29,28 +30,21 @@ enum RequestType {
 
 struct RequestInfo {
     RequestType requestType;
-    char path[1024];
-    char version[16];
     int content_length;
 } typedef RequestInfo;
 
 
-// function declarations:
-void display_info(RequestInfo info);
-void handle_http_request(char buffer[], int new_fd);
-void handle_socket_transaction(int new_fd, char output[], int output_valid_bytes);
-void clear_one_request_buffer(char buffer[], char* request_end_ptr, int* output_valid_bytes);
-RequestInfo find_Request_Info(char buffer[]);
+void handle_conversation(int new_fd);
+void handle_one_request(int new_fd, char buffer_one_request[]);
+void clear_one_request(char buffer[], int request_new_start_index);
 
 
-
-int main(int argc, char* port_in[]) { //arr at [0] is name / Aufrufpfad Programm, [1] is first argument
+int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_in[1] -> IP, port[2] -> port
 
     if(argc != 3) {
-        printf("number of input arguments incorrect");
-        return -1;
+        perror("INCORRECT_INPUT_ARGUMENT_AMOUNT");
+        exit(1);
     }
-
 
     struct sockaddr_storage storage;
     socklen_t addr_size;
@@ -59,251 +53,142 @@ int main(int argc, char* port_in[]) { //arr at [0] is name / Aufrufpfad Programm
 
     int sockfd, new_fd; //file descriptors
 
-    // -- set up hint for getaddrinf()
-    memset(&hints, 0, sizeof(hints)); //set all to zeros
-    hints.ai_family = AF_INET; //automatic IPv4 /IPv6 //gerdae nur IPv4
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
 
-    if(getaddrinfo(port_in[1], port_in[2], &hints, &res) != 0) {
-        perror("addrInfo");
+    if(getaddrinfo(arguments_in[1], arguments_in[2], &hints, &res) != 0) {
+        perror("GETADDRINFO");
         exit(1);
     } 
 
     if((sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol)) == -1) {
-        perror("socket");
+        perror("SOCKET");
         exit(1);
     }
 
     int yes = 1;
     if(setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == -1) {
-        perror("setsockopt");
+        perror("SETSOCKOPT");
         exit(1);
     }
     
     if(bind(sockfd, res->ai_addr, res->ai_addrlen) == -1) {
-        perror("bind");
+        perror("BIND");
         exit(1);
     }
 
     if(listen(sockfd, BACKLOG) == -1) {
-        perror("listen");
+        perror("LISTEN");
         exit(1);
     }
 
-    fprintf(stderr, "Server listening on %s:%s\n",
-        port_in[1], port_in[2]);
-    fflush(stderr);
-
-
-
-    addr_size = sizeof storage;
-
-    int output_valid_bytes = 0;
-    char output[BUFFER_CAPACITY];
-    memset(output, 0, sizeof(output)); // setzt \0 überall
-
+    addr_size = sizeof(storage);
 
     while(1) {
         if((new_fd = accept(sockfd, (struct sockaddr *)&storage, &addr_size)) == -1) {
-            perror("accept");
+            perror("ACCEPT");
             exit(1);
-        }
-
-        handle_socket_transaction(new_fd, output, output_valid_bytes);
+        }  
         
+        handle_conversation(new_fd);
+
         close(new_fd);
     }
-
-    
-
 }
 
-RequestInfo find_Request_Info(char buffer[]) {
-    RequestInfo info;
-
-    info.content_length = -1;
-
-    char method[16];
-    char path[1024];
-    char version[16];
+void handle_conversation(int new_fd) {
 
 
-    if(sscanf(buffer, "%15s %1023s %15s", method, path, version) != 3) { //returns number of arguments read
-        printf("2\n");
-        info.requestType = INCORRECT;
-    }
-
-    int start_length = strlen(method) + strlen(path) + strlen(version); //does not include \r\n jeweils ()
-    start_length = start_length + strlen("\r\n\r\n");
-
-    if(strlen(method) == 0 || strlen(path) == 0 || strlen(version) == 0) {
-        info.requestType = INCORRECT;
-    }
-
-    if(strcmp(method, "GET") == 0) {
-        info.requestType = GET;
-    } else if(strcmp(method, "PUT") == 0) {
-        info.requestType = PUT;
-    } else if(strcmp(method, "DELETE") == 0) {
-        info.requestType = DELETE;
-    } else if(strcmp(method, "POST") == 0) {
-        info.requestType = POST;
-    } else {
-        info.requestType = INCORRECT;
-        printf("3\n");
-        return info;
-    }
-
-    strcpy(info.path,path);
-    strcpy(info.version,version);
-
-    strcpy(info.path, buffer + start_length);
-
-    //look at headers <key>: <value>
-
-    char* curent_pos = buffer + start_length;
+    char buffer[BUFFER_CAPACITY];
+    memset(buffer,0,BUFFER_CAPACITY);
+    char* buffer_write_ptr = buffer;
+    int buffer_valid_bytes = 0;
 
     while(1) {
-        char key[1024];
-        memset(key,0,1023);
-        char value[1024];
-        memset(value,0,1023);
-
-        int read = sscanf(curent_pos, "%1023s %1023s",key, value);
-        if(read == 1 || read > 2) {
-            info.requestType = INCORRECT;
-            printf("%s",key);
-            printf("4\n");
-            return info;
-        } else if (read == 0) {
-            break;
-        } else if (read == EOF) {
-            break;
-        }
-
-        curent_pos = curent_pos + (strlen(key) + strlen(value) + 3); //Leerzeichen + \r\n
-
-
-        if(key[strlen(key) - 1] != ':') {
-            printf("TESTEST: %s \n",key);
-            info.requestType = INCORRECT;
-            return info;
-        }
-
-        if(strcmp(key,"Content-Length:") == 0) {
-            int i;
-            sscanf(value, "%i", &i);
-            info.content_length = i;
-        }
-
-    }
-    
-    return info;
-
-}
-
-void display_info(RequestInfo info) {
-    printf("-------\n");
-    printf("Content Length: %i\n",info.content_length);
-    printf("Request Type: %i\n", info.requestType);
-    printf("-------\n");
-}
-
-void handle_http_request(char buffer[], int new_fd) {
-
-    RequestInfo info = find_Request_Info(buffer);
-
-    display_info(info);
-
-    //check if INCORRECT, bc. all other values then undefined 
-
-    
-    char response[1024];
-    memset(response, 0, 1024);
-
-    switch(info.requestType) {
-        case INCORRECT:
-            strcpy(response, "HTTP/1.1 400 Bad Request\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n"
-            "\r\n");  
-        break;
-        case GET:
-            printf("GET SUCCESFULL\n");
-            strcpy(response, "HTTP/1.1 404 Not Found\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n"
-            "\r\n");        
-        break;
-        default:
-            strcpy(response, "HTTP/1.1 501 Not Implemented\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n"
-            "\r\n");   
-        break;
-    }
-
-    if(send(new_fd, response, sizeof(response) - 1, 0) == -1) {
-        perror("send");
-        exit(1);
-    }
-
-}
-
-
-
-void handle_socket_transaction(int new_fd, char output[], int output_valid_bytes) {
-    while(1) {
-        int bytes_send = recv(new_fd, output + output_valid_bytes * sizeof(char), BUFFER_CAPACITY - output_valid_bytes - 1, 0); 
-        if(bytes_send < 0) {
-            perror("recv");
+        int message_bytes_send = recv(new_fd, buffer_write_ptr, BUFFER_CAPACITY - buffer_valid_bytes - 1, 0);
+        if(message_bytes_send < 0) {
+            perror("RECV");
             exit(1);
-            return;
-        } else if (bytes_send == 0) {
-            memset(output,0, BUFFER_CAPACITY);
-            printf("end of transmission reached\n");
+        } else if(message_bytes_send == 0) { //transmission finished succesfully
             return;
         }
 
-        output_valid_bytes = output_valid_bytes + bytes_send;
-        output[output_valid_bytes] = '\0';
+        buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
+        buffer_write_ptr = buffer_write_ptr + message_bytes_send;
 
+        printf("%s",buffer);
 
-        while(1) { //check for complete http requests
-            char* request_end = strstr(output, "\r\n\r\n");
+        //check if html is complete after recv, there could be multiple
 
-            char sanitized[BUFFER_CAPACITY];
-            strcpy(sanitized,output);
-            *(strstr(sanitized, "\r\n\r\n") + 4) = '\0';
-            
-
-            if(request_end != NULL) { // one message send completly
-                handle_http_request(sanitized, new_fd);
-
-                clear_one_request_buffer(output, request_end, &output_valid_bytes);
-            } else {
+        while(1) {
+            char* request_end_ptr = strstr(buffer, "\r\n\r\n");
+            if(request_end_ptr == NULL) { 
                 break;
             }
-        } 
+
+            int request_new_start_index = request_end_ptr - buffer + 4;
+
+            //create sanitized char[]
+            char buffer_one_request[BUFFER_CAPACITY];
+            memset(buffer_one_request,0,BUFFER_CAPACITY);
+            for(int i = 0; i < request_new_start_index; i++) {
+                buffer_one_request[i] = buffer[i];
+            }
+
+            handle_one_request(new_fd, buffer_one_request);
+
+            clear_one_request(buffer, request_new_start_index);
+
+            buffer_valid_bytes = buffer_valid_bytes - request_new_start_index;
+            buffer_write_ptr = buffer_write_ptr - request_new_start_index;
+        }
+    }
+}
+
+void handle_one_request(int new_fd, char buffer_one_request[]) { //terminates with \0
+
+    
+
+    char reply[] = "HTTP/1.1 400 Bad Request\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+    send(new_fd, reply, sizeof(reply)-1,0);
+}
+
+void clear_one_request(char buffer[], int request_new_start_index) {
+    int j = 0;
+    for(int i = request_new_start_index; i < BUFFER_CAPACITY; i++) {
+        buffer[j] = buffer[i];
+        j++;
+    }
+    while(j < BUFFER_CAPACITY) {
+        buffer[j] = '\0';
+        j++;
     }
 }
 
 
-void clear_one_request_buffer(char buffer[], char* request_end_ptr, int* output_valid_bytes) {
-    char* request_end = request_end_ptr + 4 * sizeof(char);
+//accepts takes one connection from stack, starts exchange with it
+//one socket can keep sending info (get via receive)
 
-    int i = 0;
-    while(*(request_end + i) != '\0' && i < BUFFER_CAPACITY) {
-        buffer[i] = *(request_end + i);
-        i++;
-    }
-    *output_valid_bytes = i;
-    while(i < BUFFER_CAPACITY) {
-        buffer[i] = '\0';
-        i++;
-    }
-}
+//receive = write in buffer at curent pointer
+//after each receive -> check if http request complete
+//if yes: 
+    //handle that request (send sanitized one request string)
+    //delete request from buffer + reset curent pointer
 
+//if no: keep on receiving (update curent pointer)
+// close socket if recv == 0 (succesfull finished signal)
 
+// -- handle http request:
+// parse info from buffer data
+// write back based on info struct
+
+// -- delete request from buffer
+// needs pointer to start of buffer + pointer to end of message
+
+// buffer for each transaction (no interchange between them)
 
