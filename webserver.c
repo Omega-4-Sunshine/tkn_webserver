@@ -8,7 +8,7 @@
 #include <stdlib.h>
 
 #define BACKLOG 10
-#define BUFFER_CAPACITY 8192
+#define BUFFER_CAPACITY 8192*2
 
 // https://en.wikipedia.org/wiki/C_data_types
 // COMPILE + RUN: make -C build && ./build/webserver 
@@ -25,11 +25,13 @@ enum RequestType {
     POST,
     PUT,
     DELETE,
+    HEAD,
     INCORRECT
 } typedef RequestType;
 
 struct RequestInfo {
     RequestType requestType;
+    char path[1024];
     int content_length;
 } typedef RequestInfo;
 
@@ -37,6 +39,7 @@ struct RequestInfo {
 void handle_conversation(int new_fd);
 void handle_one_request(int new_fd, char buffer_one_request[]);
 void clear_one_request(char buffer[], int request_new_start_index);
+RequestInfo find_Request_Info(char buffer[]);
 
 
 int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_in[1] -> IP, port[2] -> port
@@ -118,7 +121,7 @@ void handle_conversation(int new_fd) {
         buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
         buffer_write_ptr = buffer_write_ptr + message_bytes_send;
 
-        printf("%s",buffer);
+        //printf("%s",buffer);
 
         //check if html is complete after recv, there could be multiple
 
@@ -149,13 +152,51 @@ void handle_conversation(int new_fd) {
 
 void handle_one_request(int new_fd, char buffer_one_request[]) { //terminates with \0
 
-    
+    RequestInfo info = find_Request_Info(buffer_one_request);
+    printf(":::%i\n",info.requestType);
+    printf(":::%s\n", info.path);
 
-    char reply[] = "HTTP/1.1 400 Bad Request\r\n"
+    char response[1024];
+    memset(response, 0, 1024);
+
+    switch(info.requestType) {
+        case INCORRECT:
+            strcpy(response, "HTTP/1.1 400 Bad Request\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n"
-            "\r\n";
-    send(new_fd, reply, sizeof(reply)-1,0);
+            "\r\n");  
+        break;
+        case GET:
+            if(strcmp(info.path,"/static/foo") == 0) {
+                strcpy(response, "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 3\r\n"
+                "\r\nFoo"); 
+            } else if (strcmp(info.path,"/static/bar") == 0) {
+                 strcpy(response, "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 3\r\n"
+                "\r\nBar");                
+            } else if (strcmp(info.path,"/static/baz") == 0) {
+                strcpy(response, "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 3\r\n"
+                "\r\nBaz");  
+            } else {
+                strcpy(response, "HTTP/1.1 404 Not Found\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n");   
+            }
+        break;
+        default:
+            strcpy(response, "HTTP/1.1 501 Not Implemented\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n");   
+        break;
+    }
+
+    //char t[] = "Reply\r\n\r\n";
+
+    send(new_fd, response, strlen(response),0); //do not take sizeof(), only send actual message length
 }
 
 void clear_one_request(char buffer[], int request_new_start_index) {
@@ -170,6 +211,85 @@ void clear_one_request(char buffer[], int request_new_start_index) {
     }
 }
 
+//make more readable
+RequestInfo find_Request_Info(char buffer[]) {
+
+    RequestInfo info;
+
+    info.content_length = -1;
+
+    char method[16];
+    char path[1024];
+    char version[16];
+
+
+    if(sscanf(buffer, "%15s %1023s %15s", method, path, version) != 3) { //returns number of arguments read
+        info.requestType = INCORRECT;
+    }
+
+    int start_length = strlen(method) + strlen(path) + strlen(version); //does not include \r\n jeweils ()
+    start_length = start_length + strlen("\r\n\r\n");
+
+    if(strlen(method) == 0 || strlen(path) == 0 || strlen(version) == 0) {
+        info.requestType = INCORRECT;
+    }
+
+    strcpy(info.path,path);
+
+    if(strcmp(method, "GET") == 0) {
+        info.requestType = GET;
+    } else if(strcmp(method, "PUT") == 0) {
+        info.requestType = PUT;
+    } else if(strcmp(method, "DELETE") == 0) {
+        info.requestType = DELETE;
+    } else if(strcmp(method, "POST") == 0) {
+        info.requestType = POST;
+    } else if(strcmp(method, "HEAD") == 0) {
+        info.requestType = HEAD;
+    } else {
+        info.requestType = INCORRECT;
+        return info;
+    }
+
+    //look at headers <key>: <value>
+
+    char* curent_pos = buffer + start_length;
+
+    while(1) {
+        char key[1024];
+        memset(key,0,1023);
+        char value[1024];
+        memset(value,0,1023);
+
+        int read = sscanf(curent_pos, "%1023s %1023s",key, value);
+        if(read == 1 || read > 2) {
+            info.requestType = INCORRECT;
+            return info;
+        } else if (read == 0) {
+            break;
+        } else if (read == EOF) {
+            break;
+        }
+
+        curent_pos = curent_pos + (strlen(key) + strlen(value) + 3); //Leerzeichen + \r\n
+
+
+        if(key[strlen(key) - 1] != ':') {
+            info.requestType = INCORRECT;
+            return info;
+        }
+
+        if(strcmp(key,"Content-Length:") == 0) {
+            int i;
+            sscanf(value, "%i", &i);
+            info.content_length = i;
+        }
+
+    }
+    
+    return info;
+
+}
 
 //accepts takes one connection from stack, starts exchange with it
 //one socket can keep sending info (get via receive)
