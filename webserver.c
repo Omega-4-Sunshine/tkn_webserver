@@ -9,6 +9,9 @@
 
 #define BACKLOG 10
 #define BUFFER_CAPACITY 8192*2
+#define PATH_MAX_LENGTH 256
+#define RESOUCE_MAX_LENGTH 8192
+#define MAX_RESOURCE_AMOUNT 100
 
 // https://en.wikipedia.org/wiki/C_data_types
 // COMPILE + RUN: make -C build && ./build/webserver 
@@ -18,6 +21,7 @@
 //git push -u origin main
 
 //./test/check_submission.sh praxis1
+
 
 
 enum RequestType {
@@ -31,15 +35,32 @@ enum RequestType {
 
 struct RequestInfo {
     RequestType requestType;
-    char path[1024];
+    char path[PATH_MAX_LENGTH];
     int content_length;
 } typedef RequestInfo;
 
+struct Resource {
+    int in_use;
+    char path[PATH_MAX_LENGTH];
+    char body[RESOUCE_MAX_LENGTH];
+    int body_length;
+} typedef Resource;
+
+
+static Resource resources[MAX_RESOURCE_AMOUNT]; //static array
+
+static struct Resource *find_resource(const char *path);
+static int put_resource(const char *path, const char *body, size_t len);
+static int delete_resource(const char *path);
+
+static int send_all(int fd, const char *data, size_t len);
+static void send_response(int fd, const char *status_line, const char *body, size_t body_len);
 
 void handle_conversation(int new_fd);
-void handle_one_request(int new_fd, char buffer_one_request[]);
+void handle_one_request(int new_fd, RequestInfo info, char body[]);
 void clear_one_request(char buffer[], int request_new_start_index);
 RequestInfo find_Request_Info(char buffer[]);
+
 
 
 int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_in[1] -> IP, port[2] -> port
@@ -121,83 +142,203 @@ void handle_conversation(int new_fd) {
         buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
         buffer_write_ptr = buffer_write_ptr + message_bytes_send;
 
-        //printf("%s",buffer);
-
-        //check if html is complete after recv, there could be multiple
-
         while(1) {
             char* request_end_ptr = strstr(buffer, "\r\n\r\n");
             if(request_end_ptr == NULL) { 
                 break;
             }
 
-            int request_new_start_index = request_end_ptr - buffer + 4;
+            //case: we have successfull ending of meta (have content-length)
+
+
+
+            int message_end_index = request_end_ptr - buffer + 4;
 
             //create sanitized char[]
             char buffer_one_request[BUFFER_CAPACITY];
             memset(buffer_one_request,0,BUFFER_CAPACITY);
-            for(int i = 0; i < request_new_start_index; i++) {
+            for(int i = 0; i < message_end_index; i++) {
                 buffer_one_request[i] = buffer[i];
             }
 
-            handle_one_request(new_fd, buffer_one_request);
+            char body[RESOUCE_MAX_LENGTH];
+            memset(body, 0, RESOUCE_MAX_LENGTH);
 
-            clear_one_request(buffer, request_new_start_index);
+            RequestInfo info = find_Request_Info(buffer_one_request); // get content length;
+            int remaining_body_length = info.content_length;
 
-            buffer_valid_bytes = buffer_valid_bytes - request_new_start_index;
-            buffer_write_ptr = buffer_write_ptr - request_new_start_index;
+            printf("qqq:%i\n", remaining_body_length);
+            printf("buffer_valid_bytes:%i\n", buffer_valid_bytes);
+            printf("message_end_index:%i\n", message_end_index);
+
+            int i = 0;
+            while(1) {
+                if(remaining_body_length == 0) {
+                    break;
+                }
+                if(message_end_index > buffer_valid_bytes) {
+                    //receiving new data, loop should handle new full requests arriving
+                    message_bytes_send = recv(new_fd, buffer_write_ptr, BUFFER_CAPACITY - buffer_valid_bytes - 1, 0);
+                    buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
+                    buffer_write_ptr = buffer_write_ptr + message_bytes_send;
+                }
+                while(buffer_valid_bytes >= message_end_index) {
+                    if(remaining_body_length == 0) {
+                        break;
+                    }
+                    body[i] = buffer[message_end_index];
+                    i++;
+                    message_end_index++;
+                    remaining_body_length--;
+                }
+            }
+
+            //here: have correct info-struct + body[] of message
+
+            handle_one_request(new_fd, info, body); //never reach here
+
+            clear_one_request(buffer, message_end_index);
+
+            buffer_valid_bytes = buffer_valid_bytes - message_end_index;
+            buffer_write_ptr = buffer_write_ptr - message_end_index;
         }
     }
 }
 
-void handle_one_request(int new_fd, char buffer_one_request[]) { //terminates with \0
+// ---
+static struct Resource *find_resource(const char *path) {
+    for (int i = 0; i < MAX_RESOURCE_AMOUNT; i++) {
+        if (resources[i].in_use && strcmp(resources[i].path, path) == 0)
+            return &resources[i];
+    }
+    return NULL;
+}
 
-    RequestInfo info = find_Request_Info(buffer_one_request);
-    printf(":::%i\n",info.requestType);
-    printf(":::%s\n", info.path);
+// Rückgabe: 201 (neu), 204 (überschrieben), -1 (Tabelle voll)
+static int put_resource(const char *path, const char *body, size_t len) {
+    struct Resource *r = find_resource(path);
+    int status = 204;
+    if (r == NULL) {
+        for (int i = 0; i < MAX_RESOURCE_AMOUNT; i++) {
+            if (!resources[i].in_use) { r = &resources[i]; break; }
+        }
+        if (r == NULL) return -1;
+        r->in_use = 1;
+        strncpy(r->path, path, PATH_MAX_LENGTH);
+        r->path[PATH_MAX_LENGTH] = '\0';
+        status = 201;
+    }
+    memcpy(r->body, body, len);
+    r->body_length = len;
+    return status;
+}
 
-    char response[1024];
-    memset(response, 0, 1024);
+// Rückgabe: 204 (gelöscht), 404 (gab es nicht)
+static int delete_resource(const char *path) {
+    struct Resource *r = find_resource(path);
+    if (r == NULL) return 404;
+    r->in_use = 0;
+    return 204;
+}
+// ---
 
-    switch(info.requestType) {
-        case INCORRECT:
-            strcpy(response, "HTTP/1.1 400 Bad Request\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n"
-            "\r\n");  
-        break;
-        case GET:
-            if(strcmp(info.path,"/static/foo") == 0) {
-                strcpy(response, "HTTP/1.1 200 OK\r\n"
-                "Content-Length: 3\r\n"
-                "\r\nFoo"); 
-            } else if (strcmp(info.path,"/static/bar") == 0) {
-                 strcpy(response, "HTTP/1.1 200 OK\r\n"
-                "Content-Length: 3\r\n"
-                "\r\nBar");                
-            } else if (strcmp(info.path,"/static/baz") == 0) {
-                strcpy(response, "HTTP/1.1 200 OK\r\n"
-                "Content-Length: 3\r\n"
-                "\r\nBaz");  
-            } else {
-                strcpy(response, "HTTP/1.1 404 Not Found\r\n"
-                "Content-Length: 0\r\n"
-                "Connection: close\r\n"
-                "\r\n");   
+static int send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void send_response(int fd, const char *status_line,
+                          const char *body, size_t body_len) {
+    char header[256];
+    int hlen = snprintf(header, sizeof(header),
+                        "%s\r\nContent-Length: %zu\r\n\r\n", status_line, body_len);
+    if (send_all(fd, header, (size_t)hlen) < 0) return;
+    if (body_len > 0) send_all(fd, body, body_len);
+}
+
+static const struct { const char *path; const char *body; } static_resources[] = {
+    { "/static/foo", "Foo" },
+    { "/static/bar", "Bar" },
+    { "/static/baz", "Baz" },
+};
+
+
+
+//has all the info in nice chunks, needs to switch response based on this data
+void handle_one_request(int new_fd, RequestInfo info, char body[]) {
+    if (info.requestType == INCORRECT) {
+        send_response(new_fd, "HTTP/1.1 400 Bad Request", NULL, 0);
+        return;
+    }
+
+    int is_dynamic = strncmp(info.path, "/dynamic/", 9) == 0;
+
+    switch (info.requestType) {
+    case GET: {
+        // 1. statische Ressourcen
+        for (size_t i = 0; i < sizeof(static_resources) / sizeof(static_resources[0]); i++) {
+            if (strcmp(info.path, static_resources[i].path) == 0) {
+                send_response(new_fd, "HTTP/1.1 200 OK",
+                              static_resources[i].body, strlen(static_resources[i].body));
+                return;
             }
-        break;
-        default:
-            strcpy(response, "HTTP/1.1 501 Not Implemented\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n"
-            "\r\n");   
+        }
+        // 2. dynamische Ressourcen
+        if (is_dynamic) {
+            struct Resource *r = find_resource(info.path);
+            if (r != NULL) {
+                send_response(new_fd, "HTTP/1.1 200 OK", r->body, r->body_length);
+                return;
+            }
+        }
+        // 3. alles andere
+        send_response(new_fd, "HTTP/1.1 404 Not Found", NULL, 0);
         break;
     }
 
-    //char t[] = "Reply\r\n\r\n";
+    case PUT: {
+        if (!is_dynamic) {
+            send_response(new_fd, "HTTP/1.1 403 Forbidden", NULL, 0);
+            break;
+        }
+        if (info.content_length < 0 || info.content_length > RESOUCE_MAX_LENGTH) {
+            send_response(new_fd, "HTTP/1.1 413 Content Too Large", NULL, 0);
+            break;
+        }
+        int status = put_resource(info.path, body, (size_t)info.content_length);
+        if (status == 201)      send_response(new_fd, "HTTP/1.1 201 Created", NULL, 0);
+        else if (status == 204) send_response(new_fd, "HTTP/1.1 204 No Content", NULL, 0);
+        else                    send_response(new_fd, "HTTP/1.1 507 Insufficient Storage", NULL, 0);
+        break;
+    }
 
-    send(new_fd, response, strlen(response),0); //do not take sizeof(), only send actual message length
+    case DELETE: {
+        if (!is_dynamic) {
+            send_response(new_fd, "HTTP/1.1 403 Forbidden", NULL, 0);
+            break;
+        }
+        if (delete_resource(info.path) == 204)
+            send_response(new_fd, "HTTP/1.1 204 No Content", NULL, 0);
+        else
+            send_response(new_fd, "HTTP/1.1 404 Not Found", NULL, 0);
+        break;
+    }
+
+    default: // POST, HEAD, ...
+        send_response(new_fd, "HTTP/1.1 501 Not Implemented", NULL, 0);
+        break;
+    }
 }
+
+
+
+
+
 
 void clear_one_request(char buffer[], int request_new_start_index) {
     int j = 0;
@@ -291,24 +432,4 @@ RequestInfo find_Request_Info(char buffer[]) {
 
 }
 
-//accepts takes one connection from stack, starts exchange with it
-//one socket can keep sending info (get via receive)
-
-//receive = write in buffer at curent pointer
-//after each receive -> check if http request complete
-//if yes: 
-    //handle that request (send sanitized one request string)
-    //delete request from buffer + reset curent pointer
-
-//if no: keep on receiving (update curent pointer)
-// close socket if recv == 0 (succesfull finished signal)
-
-// -- handle http request:
-// parse info from buffer data
-// write back based on info struct
-
-// -- delete request from buffer
-// needs pointer to start of buffer + pointer to end of message
-
-// buffer for each transaction (no interchange between them)
 
