@@ -3,9 +3,16 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
+#include <ctype.h>
+#include <signal.h>
 
 #include <stdlib.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   // macOS kennt das Flag nicht, dort hilft signal(SIGPIPE, SIG_IGN)
+#endif
 
 #define BACKLOG 10
 #define BUFFER_CAPACITY 8192*2
@@ -30,7 +37,8 @@ enum RequestType {
     PUT,
     DELETE,
     HEAD,
-    INCORRECT
+    OTHER,      // syntaktisch korrekte, aber unbekannte Methode -> 501
+    INCORRECT   // syntaktisch inkorrekt -> 400
 } typedef RequestType;
 
 struct RequestInfo {
@@ -70,6 +78,8 @@ int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_i
         exit(1);
     }
 
+    signal(SIGPIPE, SIG_IGN); // Schreiben auf geschlossene Verbindung soll den Server nicht beenden
+
     struct sockaddr_storage storage;
     socklen_t addr_size;
     struct addrinfo hints;
@@ -103,17 +113,18 @@ int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_i
         exit(1);
     }
 
+    freeaddrinfo(res);
+
     if(listen(sockfd, BACKLOG) == -1) {
         perror("LISTEN");
         exit(1);
     }
 
-    addr_size = sizeof(storage);
-
     while(1) {
+        addr_size = sizeof(storage); // muss vor jedem accept neu gesetzt werden
         if((new_fd = accept(sockfd, (struct sockaddr *)&storage, &addr_size)) == -1) {
             perror("ACCEPT");
-            exit(1);
+            continue;
         }  
         
         handle_conversation(new_fd);
@@ -134,7 +145,7 @@ void handle_conversation(int new_fd) {
         int message_bytes_send = recv(new_fd, buffer_write_ptr, BUFFER_CAPACITY - buffer_valid_bytes - 1, 0);
         if(message_bytes_send < 0) {
             perror("RECV");
-            exit(1);
+            return; // nur diese Verbindung beenden, nicht den ganzen Server
         } else if(message_bytes_send == 0) { //transmission finished succesfully
             return;
         }
@@ -147,10 +158,6 @@ void handle_conversation(int new_fd) {
             if(request_end_ptr == NULL) { 
                 break;
             }
-
-            //case: we have successfull ending of meta (have content-length)
-
-
 
             int message_end_index = request_end_ptr - buffer + 4;
 
@@ -165,37 +172,33 @@ void handle_conversation(int new_fd) {
             memset(body, 0, RESOUCE_MAX_LENGTH);
 
             RequestInfo info = find_Request_Info(buffer_one_request); // get content length;
-            int remaining_body_length = info.content_length;
 
-            printf("qqq:%i\n", remaining_body_length);
-            printf("buffer_valid_bytes:%i\n", buffer_valid_bytes);
-            printf("message_end_index:%i\n", message_end_index);
-
-            int i = 0;
-            while(1) {
-                if(remaining_body_length == 0) {
-                    break;
-                }
-                if(message_end_index > buffer_valid_bytes) {
-                    //receiving new data, loop should handle new full requests arriving
-                    message_bytes_send = recv(new_fd, buffer_write_ptr, BUFFER_CAPACITY - buffer_valid_bytes - 1, 0);
-                    buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
-                    buffer_write_ptr = buffer_write_ptr + message_bytes_send;
-                }
-                while(buffer_valid_bytes >= message_end_index) {
-                    if(remaining_body_length == 0) {
-                        break;
-                    }
-                    body[i] = buffer[message_end_index];
-                    i++;
-                    message_end_index++;
-                    remaining_body_length--;
-                }
+            if(info.requestType == INCORRECT) {
+                info.content_length = 0; // bei kaputtem Request nicht auf einen Body warten
             }
+
+            if(info.content_length > RESOUCE_MAX_LENGTH) {
+                send_response(new_fd, "HTTP/1.1 400 Bad Request", NULL, 0);
+                return; // Body passt nicht in unseren Puffer, Verbindung schliessen
+            }
+
+            //warten, bis der komplette Body im Buffer liegt
+            int total_length = message_end_index + info.content_length;
+            while(buffer_valid_bytes < total_length) {
+                message_bytes_send = recv(new_fd, buffer_write_ptr, BUFFER_CAPACITY - buffer_valid_bytes - 1, 0);
+                if(message_bytes_send <= 0) {
+                    return; // Verbindung geschlossen oder Fehler
+                }
+                buffer_valid_bytes = buffer_valid_bytes + message_bytes_send;
+                buffer_write_ptr = buffer_write_ptr + message_bytes_send;
+            }
+
+            memcpy(body, buffer + message_end_index, info.content_length);
+            message_end_index = total_length; // Header + Body gehoeren zu diesem Request
 
             //here: have correct info-struct + body[] of message
 
-            handle_one_request(new_fd, info, body); //never reach here
+            handle_one_request(new_fd, info, body);
 
             clear_one_request(buffer, message_end_index);
 
@@ -224,8 +227,8 @@ static int put_resource(const char *path, const char *body, size_t len) {
         }
         if (r == NULL) return -1;
         r->in_use = 1;
-        strncpy(r->path, path, PATH_MAX_LENGTH);
-        r->path[PATH_MAX_LENGTH] = '\0';
+        strncpy(r->path, path, PATH_MAX_LENGTH - 1);
+        r->path[PATH_MAX_LENGTH - 1] = '\0';
         status = 201;
     }
     memcpy(r->body, body, len);
@@ -329,14 +332,11 @@ void handle_one_request(int new_fd, RequestInfo info, char body[]) {
         break;
     }
 
-    default: // POST, HEAD, ...
+    default: // POST, HEAD, OTHER ...
         send_response(new_fd, "HTTP/1.1 501 Not Implemented", NULL, 0);
         break;
     }
 }
-
-
-
 
 
 
@@ -356,26 +356,30 @@ void clear_one_request(char buffer[], int request_new_start_index) {
 RequestInfo find_Request_Info(char buffer[]) {
 
     RequestInfo info;
+    memset(&info, 0, sizeof(info));
+    info.requestType = INCORRECT;
+    info.content_length = 0;   // kein Content-Length-Header -> kein Body
 
-    info.content_length = -1;
+    char method[16] = {0};
+    char path[1024] = {0};
+    char version[16] = {0};
+    int consumed = 0;
 
-    char method[16];
-    char path[1024];
-    char version[16];
-
-
-    if(sscanf(buffer, "%15s %1023s %15s", method, path, version) != 3) { //returns number of arguments read
-        info.requestType = INCORRECT;
+    //Startzeile: <Method> <URI> <HTTPVersion>\r\n
+    if(sscanf(buffer, "%15s %1023s %15s%n", method, path, version, &consumed) != 3) {
+        return info;
+    }
+    if(buffer[consumed] != '\r' || buffer[consumed + 1] != '\n') {
+        return info; // zusaetzliche Tokens oder zu lange Woerter in der Startzeile
+    }
+    if(strncmp(version, "HTTP/", 5) != 0) {
+        return info;
+    }
+    if(strlen(path) >= PATH_MAX_LENGTH) {
+        return info;
     }
 
-    int start_length = strlen(method) + strlen(path) + strlen(version); //does not include \r\n jeweils ()
-    start_length = start_length + strlen("\r\n\r\n");
-
-    if(strlen(method) == 0 || strlen(path) == 0 || strlen(version) == 0) {
-        info.requestType = INCORRECT;
-    }
-
-    strcpy(info.path,path);
+    strcpy(info.path, path);
 
     if(strcmp(method, "GET") == 0) {
         info.requestType = GET;
@@ -388,48 +392,48 @@ RequestInfo find_Request_Info(char buffer[]) {
     } else if(strcmp(method, "HEAD") == 0) {
         info.requestType = HEAD;
     } else {
-        info.requestType = INCORRECT;
-        return info;
+        info.requestType = OTHER;
     }
 
-    //look at headers <key>: <value>
+    //look at headers <key>: <value>, Zeile fuer Zeile
 
-    char* curent_pos = buffer + start_length;
+    char* line = buffer + consumed + 2;
 
     while(1) {
-        char key[1024];
-        memset(key,0,1023);
-        char value[1024];
-        memset(value,0,1023);
-
-        int read = sscanf(curent_pos, "%1023s %1023s",key, value);
-        if(read == 1 || read > 2) {
-            info.requestType = INCORRECT;
-            return info;
-        } else if (read == 0) {
-            break;
-        } else if (read == EOF) {
-            break;
+        char* eol = strstr(line, "\r\n");
+        if(eol == NULL || eol == line) {
+            break; // leere Zeile = Ende der Header
         }
 
-        curent_pos = curent_pos + (strlen(key) + strlen(value) + 3); //Leerzeichen + \r\n
-
-
-        if(key[strlen(key) - 1] != ':') {
-            info.requestType = INCORRECT;
-            return info;
+        char* colon = memchr(line, ':', eol - line); // nur am ERSTEN Doppelpunkt trennen
+        if(colon == NULL || colon == line) {
+            goto incorrect;
         }
 
-        if(strcmp(key,"Content-Length:") == 0) {
-            int i;
-            sscanf(value, "%i", &i);
-            info.content_length = i;
+        for(char* c = line; c < colon; c++) {
+            if(isspace((unsigned char)*c)) {
+                goto incorrect; // Key darf keine Leerzeichen enthalten
+            }
         }
 
+        if(colon - line == 14 && strncasecmp(line, "Content-Length", 14) == 0) {
+            long v = strtol(colon + 1, NULL, 10);
+            if(v < 0) {
+                goto incorrect;
+            }
+            if(v > RESOUCE_MAX_LENGTH) {
+                v = RESOUCE_MAX_LENGTH + 1; // wird in handle_conversation abgelehnt
+            }
+            info.content_length = (int)v;
+        }
+
+        line = eol + 2;
     }
-    
+
     return info;
 
+incorrect:
+    info.requestType = INCORRECT;
+    info.content_length = 0;
+    return info;
 }
-
-
