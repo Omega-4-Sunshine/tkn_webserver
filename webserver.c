@@ -25,8 +25,9 @@
 #include <stdlib.h>
 
 // other file includes
-#include "includes/http.h"
-#include "includes/util.h"
+#include "http.h"
+#include "util.h"
+#include "data.h"
 
 #define BACKLOG 10
 #define BUFFER_CAPACITY 8192*2
@@ -70,8 +71,18 @@ struct Resource {
     int body_length;
 } typedef Resource;
 
-static Resource resources[MAX_RESOURCE_AMOUNT]; 
+// static Resource resources[MAX_RESOURCE_AMOUNT]; 
+
+// TODO ---- copied from reference -------------------
+struct tuple resources[MAX_RESOURCE_AMOUNT] = {
+    {"/static/foo", "Foo", sizeof "Foo" - 1},
+    {"/static/bar", "Bar", sizeof "Bar" - 1},
+    {"/static/baz", "Baz", sizeof "Baz" - 1}
+};
+
 // * -------------------------------------------------
+
+
 
 
 
@@ -251,88 +262,6 @@ int handle_connection(struct connection_state *state) {
                                 window_end - window_start);
     return 1;
 }
-
-/**
- * Derives a sockaddr_in structure from the provided host and port information.
- *
- * @param host The host (IP address or hostname) to be resolved into a network
- * address.
- * @param port The port number to be converted into network byte order.
- *
- * @return A sockaddr_in structure representing the network address derived from
- * the host and port.
- */
-static struct sockaddr_in derive_sockaddr(const char *host, const char *port) {
-    struct addrinfo hints = {
-        .ai_family = AF_INET,
-    };
-    struct addrinfo *result_info;
-
-    // Resolve the host (IP address or hostname) into a list of possible
-    // addresses.
-    int returncode = getaddrinfo(host, port, &hints, &result_info);
-    if (returncode) {
-        fprintf(stderr, "Error parsing host/port");
-        exit(EXIT_FAILURE);
-    }
-
-    // Copy the sockaddr_in structure from the first address in the list
-    struct sockaddr_in result = *((struct sockaddr_in *)result_info->ai_addr);
-
-    // Free the allocated memory for the result_info
-    freeaddrinfo(result_info);
-    return result;
-}
-
-/**
- * Sets up a TCP server socket and binds it to the provided sockaddr_in address.
- *
- * @param addr The sockaddr_in structure representing the IP address and port of
- * the server.
- *
- * @return The file descriptor of the created TCP server socket.
- */
-static int setup_server_socket(struct sockaddr_in addr) {
-    const int enable = 1;
-    const int backlog = 1;
-
-    // Create a socket
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == -1) {
-        perror("socket");
-        exit(EXIT_FAILURE);
-    }
-
-    // Avoid dead lock on connections that are dropped after poll returns but
-    // before accept is called
-    if (fcntl(sock, F_SETFL, O_NONBLOCK) == -1) {
-        perror("fcntl");
-        exit(EXIT_FAILURE);
-    }
-
-    // Set the SO_REUSEADDR socket option to allow reuse of local addresses
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable)) ==
-        -1) {
-        perror("setsockopt");
-        exit(EXIT_FAILURE);
-    }
-
-    // Bind socket to the provided address
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-        perror("bind");
-        close(sock);
-        exit(EXIT_FAILURE);
-    }
-
-    // Start listening on the socket with maximum backlog of 1 pending
-    // connection
-    if (listen(sock, backlog)) {
-        perror("listen");
-        exit(EXIT_FAILURE);
-    }
-
-    return sock;
-}
 // TODO ------------------------------------------
 
 
@@ -396,7 +325,7 @@ int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_i
 
             int curent_socket_file_descriptor = sockets[curent_socket_id].fd;
 
-            if(curent_socket_file_descriptor = server_socket_file_descriptor) { // if curent socket is server socket (which takes new requests)
+            if(curent_socket_file_descriptor == server_socket_file_descriptor) { // if curent socket is server socket (which takes new requests)
 
                 int conversation_socket_file_descriptor = accept(server_socket_file_descriptor, NULL, NULL);
                 if(conversation_socket_file_descriptor == -1) {
@@ -422,7 +351,7 @@ int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_i
 
                 int connection_terminated = handle_connection(&connection_state);
 
-                if(connection_terminated != 0) {
+                if(connection_terminated == 0) {
                     sockets[0].events = POLLIN;
                     sockets[1].fd = -1;
                     sockets[1].events = 0;
@@ -431,3 +360,4 @@ int main(int argc, char* arguments_in[]) { // port_in[0] -> program name, port_i
         }
     }
 }
+

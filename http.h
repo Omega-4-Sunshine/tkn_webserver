@@ -57,3 +57,4 @@ ssize_t parse_request(char *buffer, size_t n, struct request *request);
  * Get value of header in request if set, or NULL.
  */
 string get_header(const struct request *request, const string name);
+

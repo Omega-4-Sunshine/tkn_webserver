@@ -26,3 +26,4 @@ uint16_t safe_strtoul(const char *restrict nptr, char **restrict endptr,
  * @return the 16 bit hash
  */
 uint16_t pseudo_hash(const unsigned char *buffer, size_t buf_len);
+
